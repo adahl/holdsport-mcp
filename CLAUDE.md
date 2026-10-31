@@ -26,7 +26,7 @@ Two front-ends over one shared data layer:
 - `src/client.ts` — `HoldsportClient`: all API access and business logic, shared by both binaries. Returns plain JS data and throws `Error`; it never prints or calls `process.exit` — each front-end decides presentation (CLI prints and exits; MCP maps throws to tool errors).
 - `src/render.ts` — CLI-only terminal rendering (tables, CSV, transcripts). The MCP server never imports it; it returns pretty-printed JSON.
 - `bin/holdsport` — CLI: arg parsing + dispatch to client + render.
-- `bin/holdsport-mcp` — MCP server: pure tool wiring around the client. Credentials arrive **per tool call** (`username`/`password`/`team_id` arguments); a fresh client is built per call and the server itself holds no credentials or startup args.
+- `bin/holdsport-mcp` — MCP server: pure tool wiring around the client. By default credentials arrive **per tool call** (`username`/`password`/`team_id` arguments) and the server never reads env. The one startup flag, `--credentials-from-env`, reads `HOLDSPORT_USERNAME`/`HOLDSPORT_PASSWORD` at startup instead and drops `username`/`password` from every tool schema (`team_id` stays per call). Either way a fresh client is built per call; unknown flags are a startup error.
 
 ### Two backends inside the client
 

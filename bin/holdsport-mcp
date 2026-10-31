@@ -14,13 +14,20 @@
  * are GraphQL reads only — `SignIn` mints an auth token but writes no data,
  * and no generic GraphQL tool is exposed.
  *
- * Credentials are passed on every tool call: each tool takes `username` and
- * `password` (and optional `team_id` / `base_url`) in its arguments, and a fresh
- * client is built per call. The server itself takes no startup arguments and
- * holds no credentials — the MCP host supplies them with each invocation. (Chat
- * access tokens minted via SignIn are cached in-process, keyed by login, so
- * repeat chat calls in a session skip re-authenticating; see clearChatTokenCache.)
+ * Credentials, two modes:
+ *  - Default: passed on every tool call — each tool takes `username` and
+ *    `password` (and optional `team_id`) in its arguments. The server never
+ *    reads the environment and holds no credentials.
+ *  - `--credentials-from-env`: read once at startup from HOLDSPORT_USERNAME /
+ *    HOLDSPORT_PASSWORD, and the `username` / `password` arguments are dropped
+ *    from every tool's schema, so the credentials never pass through the model
+ *    and an agent can't switch logins. `team_id` stays a per-call argument.
+ * Either way a fresh client is built per call. (Chat access tokens minted via
+ * SignIn are cached in-process, keyed by login, so repeat chat calls in a
+ * session skip re-authenticating; see clearChatTokenCache.)
  */
+
+import { parseArgs } from "node:util";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -32,9 +39,49 @@ import {
   type RegistrationType,
 } from "../src/client.ts";
 
+type Credentials = { username: string; password: string };
+
+/**
+ * Parse startup flags. Strict: an unknown flag is a startup error rather than
+ * silently ignored. Returns the env credentials when `--credentials-from-env`
+ * is set, else undefined (credentials then come from each tool call).
+ */
+function startupCredentials(): Credentials | undefined {
+  let values: { "credentials-from-env"?: boolean };
+  try {
+    ({ values } = parseArgs({
+      args: process.argv.slice(2),
+      options: { "credentials-from-env": { type: "boolean" } },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+  }
+  if (!values["credentials-from-env"]) return undefined;
+
+  const username = process.env.HOLDSPORT_USERNAME;
+  const password = process.env.HOLDSPORT_PASSWORD;
+  if (!username || !password) {
+    fail(
+      "--credentials-from-env requires HOLDSPORT_USERNAME and HOLDSPORT_PASSWORD " +
+        "to be set in the environment",
+    );
+  }
+  return { username, password };
+}
+
+/** Startup failure: stdout is the MCP channel, so report on stderr and exit. */
+function fail(message: string): never {
+  process.stderr.write(`holdsport-mcp: ${message}\n`);
+  process.exit(1);
+}
+
+const envCredentials = startupCredentials();
+
 const server = new McpServer({ name: "holdsport", version: "1.0.0" });
 
-/** Credential fields every tool accepts. */
+/** Credential fields every tool accepts (default mode only). */
 const auth = {
   username: z
     .string()
@@ -59,18 +106,31 @@ const registrationType = z
       "signed up by default), pick_out_sub_teams, no_registration (no sign-up)",
   );
 
-type Auth = {
-  username: string;
-  password: string;
-  team_id?: string;
-};
+/** Credential fields in a tool's input schema: none when they come from env. */
+const authShape: Partial<typeof auth> = envCredentials ? {} : auth;
 
-/** Build a per-call client from the credentials supplied in a tool's arguments. */
-function clientFor(a: Auth): HoldsportClient {
+/**
+ * Appended to GraphQL-backed tool descriptions. Irrelevant when the model
+ * isn't the one supplying `username`, so dropped in env mode.
+ */
+const LOGIN_NOTE = envCredentials
+  ? ""
+  : " `username` must be the login username, not the email.";
+
+/**
+ * Build a per-call client: credentials from env (if configured at startup) or
+ * from the tool's own arguments; `team_id` always from the arguments.
+ */
+function clientFor(args: Partial<Credentials> & { team_id?: string }): HoldsportClient {
+  const creds = envCredentials ?? args;
+  if (!creds.username || !creds.password) {
+    // Unreachable in default mode (the schema requires both); kept as a guard.
+    throw new Error("Missing credentials: username and password are required");
+  }
   return new HoldsportClient({
-    username: a.username,
-    password: a.password,
-    teamId: a.team_id,
+    username: creds.username,
+    password: creds.password,
+    teamId: args.team_id,
   });
 }
 
@@ -96,24 +156,26 @@ function toolError(err: unknown) {
 
 /**
  * Register a tool whose handler returns plain data; wraps it so the result is
- * serialized and any throw becomes an `isError` result. Every tool's input
- * schema carries the credential fields, so the handler always receives them.
+ * serialized and any throw becomes an `isError` result. In default mode every
+ * tool's input schema carries the credential fields; in env mode it carries
+ * none and the client is built from the startup credentials instead.
  */
 function tool<Extra extends z.ZodRawShape>(
   name: string,
   config: { title: string; description: string; inputSchema?: Extra },
   run: (
     client: HoldsportClient,
-    args: z.infer<z.ZodObject<Extra & typeof auth>>,
+    args: z.infer<z.ZodObject<Extra>>,
   ) => Promise<unknown>,
 ): void {
-  const inputSchema = { ...auth, ...(config.inputSchema ?? ({} as Extra)) };
+  const inputSchema = { ...authShape, ...(config.inputSchema ?? ({} as Extra)) };
   server.registerTool(
     name,
     { title: config.title, description: config.description, inputSchema },
-    async (args: z.infer<z.ZodObject<Extra & typeof auth>>) => {
+    async (args: z.infer<z.ZodObject<Extra>> & Partial<Credentials>) => {
       try {
-        return ok(await run(clientFor(args), args));
+        const client = clientFor(args as Partial<Credentials> & { team_id?: string });
+        return ok(await run(client, args));
       } catch (err) {
         return toolError(err);
       }
@@ -183,8 +245,7 @@ tool(
     title: "List activities",
     description:
       "List a team's upcoming activities, from `date` (YYYY-MM-DD, default today) onward, " +
-      "one page at a time: event type, place, and sign-up count per activity. " +
-      "`username` must be the login username, not the email.",
+      "one page at a time: event type, place, and sign-up count per activity." + LOGIN_NOTE,
     inputSchema: {
       team_id: teamId,
       date: z.string().optional().describe("Start date YYYY-MM-DD (default: today)"),
@@ -201,8 +262,7 @@ tool(
     title: "Activity detail + attendance",
     description:
       "Show one activity with its full attendance breakdown: counts plus the named " +
-      "attending / not-attending / no-answer lists. " +
-      "`username` must be the login username, not the email.",
+      "attending / not-attending / no-answer lists." + LOGIN_NOTE,
     inputSchema: {
       activity_id: z.string().describe("Activity id"),
     },
@@ -216,8 +276,7 @@ tool(
     title: "List event types",
     description:
       "List a team's activity event types (id, name, color) — the valid `event_type_id` " +
-      "values for create_activity. " +
-      "`username` must be the login username, not the email.",
+      "values for create_activity." + LOGIN_NOTE,
     inputSchema: { team_id: teamId },
   },
   (client, a) => client.listEventTypes(a.team_id),
@@ -231,8 +290,7 @@ tool(
       "Create a new activity on a team's calendar. THIS IS THE ONE TOOL THAT WRITES to " +
       "Holdsport (production data, visible to the whole team). Show the user the exact " +
       "details and get their explicit approval first; only then call with `confirm: true`. " +
-      "This tool offers no way to delete an activity afterwards. " +
-      "`username` must be the login username, not the email.",
+      "This tool offers no way to delete an activity afterwards." + LOGIN_NOTE,
     inputSchema: {
       team_id: teamId,
       name: z.string().describe("Activity name"),
@@ -299,8 +357,7 @@ tool(
       "Read the activity first (the `activity` tool), show the user exactly what will " +
       "change, and get their explicit approval; only then call with `confirm: true`. " +
       "For an activity in a repeating series, only that occurrence is changed — this " +
-      "tool never touches the rest of the series (use the Holdsport app for that). " +
-      "`username` must be the login username, not the email.",
+      "tool never touches the rest of the series (use the Holdsport app for that)." + LOGIN_NOTE,
     inputSchema: {
       activity_id: z.string().describe("Activity id"),
       name: z.string().optional().describe("New activity name"),
@@ -395,8 +452,7 @@ tool(
   {
     title: "List chat rooms",
     description:
-      "List your chat rooms (GraphQL), each with unread count and a last-message preview. " +
-      "`username` must be the login username, not the email.",
+      "List your chat rooms (GraphQL), each with unread count and a last-message preview." + LOGIN_NOTE,
   },
   (client) => client.listChatRooms(),
 );
@@ -406,8 +462,7 @@ tool(
   {
     title: "Read chat room",
     description:
-      "Show a chat room's messages (GraphQL), oldest first. `limit` keeps only the most recent N. " +
-      "`username` must be the login username, not the email.",
+      "Show a chat room's messages (GraphQL), oldest first. `limit` keeps only the most recent N." + LOGIN_NOTE,
     inputSchema: {
       room_id: z.string().describe("Chat room id"),
       limit: z
@@ -425,8 +480,7 @@ tool(
     title: "List emails",
     description:
       "List your email inbox (GraphQL), most recent first: subject, sender, date, read state. " +
-      "`sent: true` lists the sent box; `limit` keeps only the most recent N. " +
-      "`username` must be the login username, not the email.",
+      "`sent: true` lists the sent box; `limit` keeps only the most recent N." + LOGIN_NOTE,
     inputSchema: {
       sent: z.boolean().optional().describe("List the sent box instead of the inbox"),
       limit: z.number().optional().describe("Only the most recent N emails"),
@@ -440,8 +494,7 @@ tool(
   {
     title: "Read email",
     description:
-      "Show a single email (GraphQL): subject, sender, recipients, body, and attachments. " +
-      "`username` must be the login username, not the email.",
+      "Show a single email (GraphQL): subject, sender, recipients, body, and attachments." + LOGIN_NOTE,
     inputSchema: {
       email_id: z.string().describe("Email id"),
     },

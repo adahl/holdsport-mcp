@@ -96,10 +96,13 @@ What to know before using the writes:
 
 Every MCP tool maps to a specific operation, with no raw request/path escape hatch, so an agent driving it can never reach an unintended endpoint. All tools are reads except `create_activity` and `update_activity` (see [Creating & editing activities](#creating--editing-activities-the-only-writes)), which require an explicit `confirm: true` argument — their descriptions instruct the agent to show the user the details and get approval before setting it. The chat/email tools are read-only, and no generic GraphQL tool is exposed.
 
-Credentials are passed on **every tool call**: each tool takes `username` and `password` arguments (team-scoped tools also take `team_id`), and a fresh client is built per call. The server itself takes no arguments and holds no credentials — the MCP host supplies them with each invocation.
+By default, credentials are passed on **every tool call**: each tool takes `username` and `password` arguments (team-scoped tools also take `team_id`), and a fresh client is built per call. In this mode the server never reads the environment and holds no credentials — the MCP host supplies them with each invocation.
+
+With `--credentials-from-env`, the server instead reads `HOLDSPORT_USERNAME` / `HOLDSPORT_PASSWORD` from its environment at startup (and exits if either is missing), and the `username` / `password` arguments disappear from every tool's schema — so the credentials never pass through the model, and an agent can't switch to another login. `team_id` stays a per-call argument either way (`HOLDSPORT_TEAM_ID` is not read).
 
 ```sh
-bun bin/holdsport-mcp
+bun bin/holdsport-mcp                         # credentials per tool call
+bun bin/holdsport-mcp --credentials-from-env  # credentials from env
 ```
 
 ### Register with Claude Cowork
@@ -117,10 +120,30 @@ bun bin/holdsport-mcp
 }
 ```
 
-The host (or the model) provides `username`/`password` with each tool call.
+The host (or the model) provides `username`/`password` with each tool call. To keep the credentials out of the model's hands, pass them via the host's `env` instead:
+
+```json
+{
+  "mcpServers": {
+    "holdsport": {
+      "command": "bun",
+      "args": [
+        "/Users/troelskn/Projects/holdsport-mcp/bin/holdsport-mcp",
+        "--credentials-from-env"
+      ],
+      "env": {
+        "HOLDSPORT_USERNAME": "your-login",
+        "HOLDSPORT_PASSWORD": "your-password"
+      }
+    }
+  }
+}
+```
+
+(Bun auto-loads `.env` only from the working directory, which an MCP host typically doesn't set to this project — so set the variables in the host config rather than relying on `.env`.)
 
 See also: [https://coworkerai.io/guide/mcp-setup](https://coworkerai.io/guide/mcp-setup)
 
 ### Tools
 
-`teams`, `members`, `member`, `roster`, `notes`, `activities`, `activity`, `event_types`, `create_activity`, `update_activity`, `tasks`, `user`, `profiles`, `chats`, `chat`, `emails`, and `email`. Every tool requires `username` and `password`; team-scoped tools also need a `team_id`. The GraphQL tools (`chats`, `chat`, `emails`, `email`, `activities`, `activity`, `event_types`, `create_activity`, `update_activity`) authenticate over GraphQL, so their `username` must be the **login username**, not the email. `create_activity` and `update_activity` are the only tools that write; everything else is read-only.
+`teams`, `members`, `member`, `roster`, `notes`, `activities`, `activity`, `event_types`, `create_activity`, `update_activity`, `tasks`, `user`, `profiles`, `chats`, `chat`, `emails`, and `email`. Every tool requires `username` and `password` (unless the server runs with `--credentials-from-env`); team-scoped tools also need a `team_id`. The GraphQL tools (`chats`, `chat`, `emails`, `email`, `activities`, `activity`, `event_types`, `create_activity`, `update_activity`) authenticate over GraphQL, so their `username` must be the **login username**, not the email. `create_activity` and `update_activity` are the only tools that write; everything else is read-only.

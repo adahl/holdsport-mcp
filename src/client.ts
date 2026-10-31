@@ -53,8 +53,10 @@ export type Query = Record<string, string | number | undefined>;
  * Build a Config from explicit overrides, falling back to environment variables
  * for any field not supplied. Throws if username/password can't be resolved.
  *
- * The CLI calls this with no arguments (pure env). The MCP server passes the
- * credentials it parsed from its command-line flags as overrides.
+ * Used by the CLI only (env, with `--user` / `--pass` / `--team` overrides).
+ * The MCP server never calls it: it builds Config directly from tool arguments,
+ * or — with `--credentials-from-env` — reads only HOLDSPORT_USERNAME /
+ * HOLDSPORT_PASSWORD itself at startup.
  */
 export function loadConfig(overrides: Partial<Config> = {}): Config {
   const username = overrides.username ?? process.env.HOLDSPORT_USERNAME;
@@ -63,7 +65,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   if (!username || !password) {
     throw new Error(
       "Missing credentials. Provide a username and password " +
-        "(CLI: HOLDSPORT_USERNAME / HOLDSPORT_PASSWORD; MCP: --username / --password).",
+        "(HOLDSPORT_USERNAME / HOLDSPORT_PASSWORD, or --user / --pass).",
     );
   }
 
@@ -813,7 +815,7 @@ export class HoldsportClient {
     if (!team) {
       throw new Error(
         "no team set: pass a team id or configure a default team " +
-          "(CLI: --team / HOLDSPORT_TEAM_ID; MCP: team_id / --team-id)",
+          "(CLI: --team / HOLDSPORT_TEAM_ID; MCP: team_id)",
       );
     }
     return String(team);
